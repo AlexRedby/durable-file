@@ -15,8 +15,16 @@ Callers can pass `directory_mode=0o700` when newly created application-data
 directories require private permissions. Existing directory permissions are
 never changed.
 
-The distribution is hosted independently on the `durable-file` orphan branch
-of the VNTTS artifacts repository and released with namespaced immutable tags.
+Install from the standalone repository with Python 3.11 or later.
+
+```bash
+python -m pip install git+https://github.com/AlexRedby/durable-file.git
+```
+
+For reproducible installs, pin a commit or release tag. The original
+`durable-file-v0.1.0` tag is available here with its original commit.
+
+Run the tests from a checkout.
 
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests
