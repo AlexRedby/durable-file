@@ -9,6 +9,7 @@ import stat
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
@@ -28,10 +29,21 @@ def _mkdir(directory: Path, mode: int) -> None:
         directory.mkdir(mode=mode, exist_ok=True)
 
 
+@dataclass
+class _StagedFile:
+    path: Path
+    moved: bool = False
+
+    def replace(self, destination: Path) -> None:
+        os.replace(self.path, destination)
+        # Another writer can now reuse the old name.
+        self.moved = True
+
+
 @contextmanager
 def _temporary(
     destination: Path, directory_mode: int | None, *, suffix: str | None = None
-) -> Iterator[tuple[int, Path]]:
+) -> Iterator[tuple[int, _StagedFile]]:
     if directory_mode is None:
         destination.parent.mkdir(parents=True, exist_ok=True)
     else:
@@ -41,14 +53,16 @@ def _temporary(
         prefix=f".{destination.stem}.",
         suffix=suffix if suffix is not None else f".tmp{destination.suffix}",
     )
-    temporary = Path(name)
+    temporary = _StagedFile(Path(name))
     try:
         yield descriptor, temporary
     except BaseException as error:
-        _discard(temporary, error)
+        if not temporary.moved:
+            _discard(temporary.path, error)
         raise
     else:
-        temporary.unlink(missing_ok=True)
+        if not temporary.moved:
+            temporary.path.unlink(missing_ok=True)
 
 
 def _discard(path: Path, error: BaseException) -> None:
@@ -59,7 +73,7 @@ def _discard(path: Path, error: BaseException) -> None:
 
 
 @contextmanager
-def _output_path(destination: Path, directory_mode: int | None) -> Iterator[Path]:
+def _output_path(destination: Path, directory_mode: int | None) -> Iterator[_StagedFile]:
     with _temporary(destination, directory_mode) as (descriptor, temporary):
         os.close(descriptor)
         yield temporary
@@ -70,8 +84,8 @@ def atomic_output_path(path: PathInput, *, directory_mode: int | None = None) ->
     """Yield a sibling path and replace the destination when the producer succeeds."""
     destination = Path(path)
     with _output_path(destination, directory_mode) as temporary:
-        yield temporary
-        os.replace(temporary, destination)
+        yield temporary.path
+        temporary.replace(destination)
 
 
 def _write(descriptor: int, content: ByteContent) -> None:
@@ -91,7 +105,14 @@ def staged_bytes(
     """Yield a synced sibling file without publishing it."""
     with _temporary(Path(path), directory_mode) as (descriptor, temporary):
         _write(descriptor, content)
-        yield temporary
+        yield temporary.path
+
+
+def _json_bytes(
+    value: object, ensure_ascii: bool, indent: int | str | None, sort_keys: bool
+) -> bytes:
+    rendered = json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
+    return (rendered + "\n").encode("utf-8")
 
 
 @contextmanager
@@ -105,10 +126,8 @@ def staged_json(
     directory_mode: int | None = None,
 ) -> Iterator[Path]:
     """Stage newline-terminated UTF-8 JSON with the same options as atomic_write_json."""
-    rendered = json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
-    with staged_bytes(
-        path, (rendered + "\n").encode("utf-8"), directory_mode=directory_mode
-    ) as temp:
+    content = _json_bytes(value, ensure_ascii, indent, sort_keys)
+    with staged_bytes(path, content, directory_mode=directory_mode) as temp:
         yield temp
 
 
@@ -119,8 +138,9 @@ def atomic_write_bytes(
     directory_mode: int | None = None,
 ) -> Path:
     destination = Path(path)
-    with staged_bytes(destination, content, directory_mode=directory_mode) as temporary:
-        os.replace(temporary, destination)
+    with _temporary(destination, directory_mode) as (descriptor, temporary):
+        _write(descriptor, content)
+        temporary.replace(destination)
     return destination
 
 
@@ -143,17 +163,8 @@ def atomic_write_json(
     sort_keys: bool = False,
     directory_mode: int | None = None,
 ) -> Path:
-    destination = Path(path)
-    with staged_json(
-        destination,
-        value,
-        ensure_ascii=ensure_ascii,
-        indent=indent,
-        sort_keys=sort_keys,
-        directory_mode=directory_mode,
-    ) as temporary:
-        os.replace(temporary, destination)
-    return destination
+    content = _json_bytes(value, ensure_ascii, indent, sort_keys)
+    return atomic_write_bytes(path, content, directory_mode=directory_mode)
 
 
 def _backup(destination: Path) -> Path | None:
@@ -202,7 +213,7 @@ def replace_file_group(
                 backup = _backup(destination)
                 if backup is not None:
                     previous[destination] = backup
-                os.replace(temporary, destination)
+                temporary.replace(destination)
                 previous.setdefault(destination, None)
         except BaseException as error:
             for destination, backup in reversed(previous.items()):
@@ -233,7 +244,8 @@ def create_new_output_group(
 
     with ExitStack() as stack:
         staged = {
-            path: stack.enter_context(_output_path(path, directory_mode)) for path in destinations
+            path: stack.enter_context(_output_path(path, directory_mode)).path
+            for path in destinations
         }
         yield tuple(staged.values())
         published: list[Path] = []

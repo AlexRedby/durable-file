@@ -7,7 +7,7 @@ checksums. Requires Python 3.11 or later and has no runtime dependencies.
 ## Install
 
 ```bash
-python -m pip install git+https://github.com/AlexRedby/durable-file.git@v0.1.2
+python -m pip install git+https://github.com/AlexRedby/durable-file.git@v0.1.3
 ```
 
 The original release remains available under the tag `durable-file-v0.1.0`.

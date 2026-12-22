@@ -58,6 +58,30 @@ class PublicationTest(unittest.TestCase):
         atomic_write_text(str(self.first), "café", encoding="latin-1")
         self.assertEqual(self.first.read_bytes(), b"caf\xe9")
 
+    def test_reused_temporary_names_survive_publication_and_rollback(self):
+        real_replace = os.replace
+        reused = []
+
+        def reuse_name(source, destination):
+            if destination == self.second:
+                raise OSError("second failed")
+            real_replace(source, destination)
+            Path(source).write_bytes(b"other writer")
+            reused.append(Path(source))
+
+        with patch("durable_file.publication.os.replace", reuse_name):
+            with atomic_output_path(self.root / "output") as temporary:
+                temporary.write_bytes(b"output")
+            atomic_write_bytes(self.root / "bytes", b"data")
+            atomic_write_json(self.root / "json", {})
+            replace_file_group({self.root / "group": b"data"})
+            with self.assertRaisesRegex(OSError, "second failed"):
+                replace_file_group({self.first: b"one", self.second: b"two"})
+        self.assertFalse(self.first.exists())
+        self.assertEqual(len(reused), 5)
+        for path in reused:
+            self.assertEqual(path.read_bytes(), b"other writer")
+
     def test_interrupted_producer_keeps_original_and_cleans_up(self):
         output = self.root / "image.png"
         output.write_bytes(b"old")
