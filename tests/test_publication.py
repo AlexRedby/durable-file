@@ -109,8 +109,9 @@ class PublicationTest(unittest.TestCase):
         self.second.mkdir()
         child = self.second / "file"
         child.write_bytes(b"untouched")
-        with self.assertRaises(OSError):
+        with self.assertRaises(IsADirectoryError) as failure:
             replace_file_group({self.first: b"new", self.second: b"invalid"})
+        self.assertEqual(Path(failure.exception.filename), self.second)
         self.assertEqual(child.read_bytes(), b"untouched")
         self.assertEqual(list(self.root.iterdir()), [self.second])
 

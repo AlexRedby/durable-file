@@ -7,7 +7,7 @@ checksums. Requires Python 3.11 or later and has no runtime dependencies.
 ## Install
 
 ```bash
-python -m pip install git+https://github.com/AlexRedby/durable-file.git@v0.1.1
+python -m pip install git+https://github.com/AlexRedby/durable-file.git@v0.1.2
 ```
 
 The original release remains available under the tag `durable-file-v0.1.0`.
@@ -48,6 +48,7 @@ replace_file_group(
 ```
 
 The group is staged before any replacement. Files are published in mapping order.
+A directory at a destination raises `IsADirectoryError` and stays in place.
 On failure, the library attempts rollback in reverse order, including removal of
 new files. If a restore fails, the backup remains on disk. The original exception
 includes notes with the failed paths and recovery errors. A failure during backup

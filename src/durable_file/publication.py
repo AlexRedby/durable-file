@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
@@ -154,14 +156,20 @@ def atomic_write_json(
     return destination
 
 
-def _backup(destination: Path) -> Path:
+def _backup(destination: Path) -> Path | None:
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), destination)
+
     descriptor, name = tempfile.mkstemp(
         dir=destination.parent, prefix=f".{destination.name}.backup.", suffix=".tmp"
     )
     backup = Path(name)
     os.close(descriptor)
     try:
-        # Keep the regular file in place so a directory cannot be moved over it.
         os.replace(destination, backup)
     except BaseException as error:
         _discard(backup, error)
@@ -191,8 +199,9 @@ def replace_file_group(
         previous: dict[Path, Path | None] = {}
         try:
             for destination, temporary in staged.items():
-                if os.path.lexists(destination):
-                    previous[destination] = _backup(destination)
+                backup = _backup(destination)
+                if backup is not None:
+                    previous[destination] = backup
                 os.replace(temporary, destination)
                 previous.setdefault(destination, None)
         except BaseException as error:
