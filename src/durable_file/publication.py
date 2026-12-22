@@ -1,44 +1,82 @@
-"""Durable publication primitives with deliberately distinct group policies."""
+"""Publish individual files and ordered groups of local files."""
 
 from __future__ import annotations
 
 import json
 import os
 import tempfile
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import TypeVar
 
 PathInput = str | os.PathLike[str]
 ByteContent = bytes | bytearray | memoryview
+_PathT = TypeVar("_PathT", bound=PathInput)
 
 
-def _ensure_parent(path: Path, directory_mode: int | None) -> None:
-    if directory_mode is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=directory_mode)
+def _mkdir(directory: Path, mode: int) -> None:
+    # Path.mkdir(parents=True) applies mode only to the last component.
+    try:
+        directory.mkdir(mode=mode, exist_ok=True)
+    except FileNotFoundError:
+        if directory == directory.parent:
+            raise
+        _mkdir(directory.parent, mode)
+        directory.mkdir(mode=mode, exist_ok=True)
 
 
 @contextmanager
-def atomic_output_path(path, *, directory_mode=None):
-    """Yield a sibling temporary path and replace one destination on success."""
-    destination = Path(path)
-    _ensure_parent(destination, directory_mode)
-    descriptor, temporary_name = tempfile.mkstemp(
+def _temporary(
+    destination: Path, directory_mode: int | None, *, suffix: str | None = None
+) -> Iterator[tuple[int, Path]]:
+    if directory_mode is None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        _mkdir(destination.parent, directory_mode)
+    descriptor, name = tempfile.mkstemp(
         dir=destination.parent,
         prefix=f".{destination.stem}.",
-        suffix=f".tmp{destination.suffix}",
+        suffix=suffix if suffix is not None else f".tmp{destination.suffix}",
     )
-    os.close(descriptor)
-    temporary = Path(temporary_name)
+    temporary = Path(name)
     try:
+        yield descriptor, temporary
+    except BaseException as error:
+        _discard(temporary, error)
+        raise
+    else:
+        temporary.unlink(missing_ok=True)
+
+
+def _discard(path: Path, error: BaseException) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as failure:
+        error.add_note(f"Could not remove {path}: {failure}")
+
+
+@contextmanager
+def _output_path(destination: Path, directory_mode: int | None) -> Iterator[Path]:
+    with _temporary(destination, directory_mode) as (descriptor, temporary):
+        os.close(descriptor)
+        yield temporary
+
+
+@contextmanager
+def atomic_output_path(path: PathInput, *, directory_mode: int | None = None) -> Iterator[Path]:
+    """Yield a sibling path and replace the destination when the producer succeeds."""
+    destination = Path(path)
+    with _output_path(destination, directory_mode) as temporary:
         yield temporary
         os.replace(temporary, destination)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+
+
+def _write(descriptor: int, content: ByteContent) -> None:
+    with os.fdopen(descriptor, "wb") as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
 
 
 @contextmanager
@@ -48,23 +86,10 @@ def staged_bytes(
     *,
     directory_mode: int | None = None,
 ) -> Iterator[Path]:
-    """Yield a durable sibling file without publishing it."""
-    destination = Path(path)
-    _ensure_parent(destination, directory_mode)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=destination.parent,
-        prefix=f".{destination.stem}.",
-        suffix=f".tmp{destination.suffix}",
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(content)
-            output.flush()
-            os.fsync(output.fileno())
+    """Yield a synced sibling file without publishing it."""
+    with _temporary(Path(path), directory_mode) as (descriptor, temporary):
+        _write(descriptor, content)
         yield temporary
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -77,18 +102,12 @@ def staged_json(
     sort_keys: bool = False,
     directory_mode: int | None = None,
 ) -> Iterator[Path]:
-    rendered = json.dumps(
-        value,
-        ensure_ascii=ensure_ascii,
-        indent=indent,
-        sort_keys=sort_keys,
-    )
+    """Stage newline-terminated UTF-8 JSON with the same options as atomic_write_json."""
+    rendered = json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
     with staged_bytes(
-        path,
-        (rendered + "\n").encode("utf-8"),
-        directory_mode=directory_mode,
-    ) as temporary:
-        yield temporary
+        path, (rendered + "\n").encode("utf-8"), directory_mode=directory_mode
+    ) as temp:
+        yield temp
 
 
 def atomic_write_bytes(
@@ -97,9 +116,10 @@ def atomic_write_bytes(
     *,
     directory_mode: int | None = None,
 ) -> Path:
-    with staged_bytes(path, content, directory_mode=directory_mode) as temporary:
-        os.replace(temporary, path)
-    return Path(path)
+    destination = Path(path)
+    with staged_bytes(destination, content, directory_mode=directory_mode) as temporary:
+        os.replace(temporary, destination)
+    return destination
 
 
 def atomic_write_text(
@@ -109,11 +129,7 @@ def atomic_write_text(
     encoding: str = "utf-8",
     directory_mode: int | None = None,
 ) -> Path:
-    return atomic_write_bytes(
-        path,
-        content.encode(encoding),
-        directory_mode=directory_mode,
-    )
+    return atomic_write_bytes(path, content.encode(encoding), directory_mode=directory_mode)
 
 
 def atomic_write_json(
@@ -125,100 +141,105 @@ def atomic_write_json(
     sort_keys: bool = False,
     directory_mode: int | None = None,
 ) -> Path:
-    rendered = json.dumps(
+    destination = Path(path)
+    with staged_json(
+        destination,
         value,
         ensure_ascii=ensure_ascii,
         indent=indent,
         sort_keys=sort_keys,
-    )
-    return atomic_write_text(
-        path,
-        rendered + "\n",
         directory_mode=directory_mode,
+    ) as temporary:
+        os.replace(temporary, destination)
+    return destination
+
+
+def _backup(destination: Path) -> Path:
+    descriptor, name = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.backup.", suffix=".tmp"
     )
+    backup = Path(name)
+    os.close(descriptor)
+    try:
+        # Keep the regular file in place so a directory cannot be moved over it.
+        os.replace(destination, backup)
+    except BaseException as error:
+        _discard(backup, error)
+        raise
+    return backup
 
 
-def replace_file_group(files: Mapping[Path, bytes], *, directory_mode=None):
-    """Replace an ordered file group and restore every prior file on failure."""
-    destinations = tuple(Path(path) for path in files)
-    if not destinations:
+def replace_file_group(
+    files: Mapping[_PathT, ByteContent], *, directory_mode: int | None = None
+) -> tuple[Path, ...]:
+    """Publish in mapping order. On failure restore prior files and retain failed backups."""
+    entries = {Path(path): content for path, content in files.items()}
+    if not entries:
         raise ValueError("at least one file is required")
-    if len(set(destinations)) != len(destinations):
+    if len(entries) != len(files):
         raise ValueError("file destinations must be unique")
 
-    staged = {}
-    backups = {}
-    published = []
-    try:
-        for destination, content in zip(destinations, files.values(), strict=True):
-            with staged_bytes(
-                destination,
-                content,
-                directory_mode=directory_mode,
-            ) as temporary:
-                persisted = temporary.with_name(temporary.name + ".staged")
-                os.replace(temporary, persisted)
-                staged[destination] = persisted
+    with ExitStack() as stack:
+        staged = {}
+        for destination, content in entries.items():
+            descriptor, temporary = stack.enter_context(
+                _temporary(destination, directory_mode, suffix=".staged")
+            )
+            _write(descriptor, content)
+            staged[destination] = temporary
 
-        for destination in destinations:
-            if destination.exists():
-                descriptor, backup_name = tempfile.mkstemp(
-                    dir=destination.parent,
-                    prefix=f".{destination.name}.backup.",
-                    suffix=".tmp",
-                )
-                os.close(descriptor)
-                backup = Path(backup_name)
+        previous: dict[Path, Path | None] = {}
+        try:
+            for destination, temporary in staged.items():
+                if os.path.lexists(destination):
+                    previous[destination] = _backup(destination)
+                os.replace(temporary, destination)
+                previous.setdefault(destination, None)
+        except BaseException as error:
+            for destination, backup in reversed(previous.items()):
+                if backup is None:
+                    _discard(destination, error)
+                    continue
+                try:
+                    os.replace(backup, destination)
+                except OSError as failure:
+                    error.add_note(f"Could not restore {destination} from {backup}: {failure}")
+            raise
+        for backup in previous.values():
+            if backup is not None:
                 backup.unlink()
-                os.replace(destination, backup)
-                backups[destination] = backup
-            os.replace(staged[destination], destination)
-            published.append(destination)
-    except BaseException:
-        for destination in reversed(destinations):
-            prior_backup = backups.get(destination)
-            if destination in published:
-                destination.unlink(missing_ok=True)
-            if prior_backup is not None and prior_backup.exists():
-                os.replace(prior_backup, destination)
-        raise
-    finally:
-        for temporary in staged.values():
-            temporary.unlink(missing_ok=True)
-        for backup in backups.values():
-            backup.unlink(missing_ok=True)
-    return destinations
+    return tuple(entries)
 
 
 @contextmanager
-def create_new_output_group(*paths, directory_mode=None):
-    """Stage and publish a group only when all destinations are new."""
+def create_new_output_group(
+    *paths: PathInput, directory_mode: int | None = None
+) -> Iterator[tuple[Path, ...]]:
+    """Publish staged files using exclusive hard links. Existing names always win."""
     destinations = tuple(Path(path) for path in paths)
     if not destinations or len(set(destinations)) != len(destinations):
         raise ValueError("output destinations must be unique and non-empty")
-    if any(destination.exists() for destination in destinations):
+    if any(os.path.lexists(path) for path in destinations):
         raise FileExistsError("create-new output group requires new destinations")
 
-    temporaries = []
-    published = []
-    try:
-        for destination in destinations:
-            _ensure_parent(destination, directory_mode)
-            descriptor, temporary_name = tempfile.mkstemp(
-                dir=destination.parent,
-                prefix=f".{destination.stem}.",
-                suffix=f".tmp{destination.suffix}",
-            )
-            os.close(descriptor)
-            temporaries.append(Path(temporary_name))
-        yield tuple(temporaries)
-        for temporary, destination in zip(temporaries, destinations, strict=True):
-            os.replace(temporary, destination)
-            published.append(destination)
-    except BaseException:
-        for destination in published:
-            destination.unlink(missing_ok=True)
-        raise
-    finally:
-        for temporary in temporaries:
-            temporary.unlink(missing_ok=True)
+    with ExitStack() as stack:
+        staged = {
+            path: stack.enter_context(_output_path(path, directory_mode)) for path in destinations
+        }
+        yield tuple(staged.values())
+        published: list[Path] = []
+        try:
+            for destination, temporary in staged.items():
+                os.link(temporary, destination)
+                published.append(destination)
+        except BaseException as error:
+            for destination in reversed(published):
+                try:
+                    # A different writer may have replaced our link since publication.
+                    if os.path.samestat(destination.lstat(), staged[destination].lstat()):
+                        destination.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as failure:
+                    error.add_note(f"Could not roll back {destination}: {failure}")
+            raise

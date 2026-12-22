@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "durable-file"
-version = "0.1.0"
+version = "0.1.1"
 description = "Explicit durable local-file publication policies"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Alex Redby" }]
 
 [project.urls]
